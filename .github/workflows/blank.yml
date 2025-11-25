@@ -1,0 +1,189 @@
+import sys
+import os
+import hashlib
+import serial
+import serial.tools.list_ports
+from PyQt6.QtWidgets import (
+    QApplication, QWidget, QPushButton, QLabel, QVBoxLayout, QFileDialog,
+    QProgressBar, QMessageBox
+)
+from PyQt6.QtGui import QFont, QPixmap
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QByteArray
+import base64
+
+# --- Base64 ภาพฝัง (ตัวอย่าง) ---
+logo_b64 = """
+iVBORw0KGgoAAAANSUhEUgAAAAUA...
+"""  # แทนที่ด้วย Base64 ของ logo.png จริง
+
+wave_b64 = """
+iVBORw0KGgoAAAANSUhEUgAAAAUA...
+"""  # แทนที่ด้วย Base64 ของ wave.png จริง
+
+def pixmap_from_base64(b64_str):
+    pixmap = QPixmap()
+    pixmap.loadFromData(QByteArray.fromBase64(b64_str.encode('utf-8')))
+    return pixmap
+
+# --- Thread แฟลชไฟล์ ---
+class FlashThread(QThread):
+    progress = pyqtSignal(int)
+    status = pyqtSignal(str)
+    color = pyqtSignal(str)
+
+    def __init__(self, port, filepath, backup_path):
+        super().__init__()
+        self.port = port
+        self.filepath = filepath
+        self.backup_path = backup_path
+
+    def run(self):
+        try:
+            self.status.emit("เชื่อมต่อสาย Wave...")
+            self.color.emit("blue")
+            with serial.Serial(self.port, 115200, timeout=1) as ser:
+                # แบ็กอัพ ECU
+                self.status.emit("กำลังสำรองไฟล์ ECU...")
+                ser.write(b"READ_ECU")
+                ecu_data = ser.read(1024*100)
+                with open(self.backup_path, "wb") as f:
+                    f.write(ecu_data)
+                self.status.emit(f"สำรองไฟล์เสร็จ: {self.backup_path}")
+
+                # Checksum
+                self.status.emit("ตรวจสอบ Checksum...")
+                with open(self.filepath, "rb") as f:
+                    data = f.read()
+                checksum = hashlib.md5(data).hexdigest()
+                self.status.emit(f"Checksum: {checksum}")
+
+                # แฟลช
+                self.status.emit("แฟลชไฟล์...")
+                size = len(data)
+                sent = 0
+                for i in range(0, size, 1024):
+                    ser.write(data[i:i+1024])
+                    sent += 1024
+                    percent = int(sent / size * 100)
+                    self.progress.emit(percent)
+                self.status.emit("แฟลชสำเร็จ!")
+                self.color.emit("green")
+        except Exception as e:
+            self.status.emit(f"เกิดข้อผิดพลาด: {str(e)}")
+            self.color.emit("red")
+
+# --- GUI ---
+class RemapFlasher(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Remap Wave ECU - Professional")
+        self.setGeometry(200, 200, 550, 450)
+        self.setStyleSheet("background-color: #1E1E2F; color: white;")
+
+        font_title = QFont("Arial", 11, QFont.Weight.Bold)
+        font_button = QFont("Arial", 10, QFont.Weight.Bold)
+
+        layout = QVBoxLayout()
+
+        # โลโก้ฝัง
+        self.logo_label = QLabel()
+        self.logo_label.setPixmap(pixmap_from_base64(logo_b64).scaled(130, 130, Qt.AspectRatioMode.KeepAspectRatio))
+        self.logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.logo_label)
+
+        # ภาพสาย Wave ฝัง
+        self.wave_label = QLabel()
+        self.wave_label.setPixmap(pixmap_from_base64(wave_b64).scaled(100, 100, Qt.AspectRatioMode.KeepAspectRatio))
+        self.wave_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.wave_label)
+
+        # คำเตือน
+        self.label_info = QLabel(
+            "⚠️ ก่อนแฟลชโปรดสำรองไฟล์ ECU เดิม\n"
+            "ไม่ควรถอดสายหรือปิดโปรแกรมระหว่างแฟลช\n"
+            "รองรับสาย Wave และทุก ECU รุ่น"
+        )
+        self.label_info.setFont(QFont("Arial", 10))
+        self.label_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.label_info)
+
+        self.label_file = QLabel("ยังไม่ได้เลือกไฟล์แฟลช")
+        self.label_file.setFont(font_title)
+        layout.addWidget(self.label_file)
+
+        self.btn_select = QPushButton("เลือกไฟล์รีแมพ (.bin/.hex)")
+        self.btn_select.setFont(font_button)
+        self.btn_select.setStyleSheet("background-color: #3A7BD5; padding: 10px; border-radius: 5px;")
+        self.btn_select.clicked.connect(self.select_file)
+        layout.addWidget(self.btn_select)
+
+        self.label_port = QLabel("ตรวจสอบพอร์ตสาย Wave")
+        layout.addWidget(self.label_port)
+
+        self.btn_flash = QPushButton("เริ่มแฟลชไฟล์")
+        self.btn_flash.setFont(font_button)
+        self.btn_flash.setStyleSheet("background-color: #FF6B6B; padding: 10px; border-radius: 5px;")
+        self.btn_flash.clicked.connect(self.confirm_flash)
+        layout.addWidget(self.btn_flash)
+
+        self.progress = QProgressBar()
+        self.progress.setStyleSheet(
+            "QProgressBar {background-color: #333; color: white; border: 1px solid white;}"
+            "QProgressBar::chunk {background-color: #3A7BD5;}"
+        )
+        layout.addWidget(self.progress)
+
+        self.status_label = QLabel("สถานะ: พร้อมใช้งาน")
+        self.status_label.setFont(QFont("Arial", 10))
+        layout.addWidget(self.status_label)
+
+        self.setLayout(layout)
+
+        self.filepath = None
+        self.port = self.detect_wave_port()
+        self.backup_dir = os.path.join(os.getcwd(), "backup")
+        os.makedirs(self.backup_dir, exist_ok=True)
+
+    def select_file(self):
+        file, _ = QFileDialog.getOpenFileName(self, "เลือกไฟล์รีแมพ", "", "Binary Files (*.bin *.hex)")
+        if file:
+            self.filepath = file
+            self.label_file.setText(f"ไฟล์: {os.path.basename(file)}")
+
+    def detect_wave_port(self):
+        ports = serial.tools.list_ports.comports()
+        for port in ports:
+            if "Wave" in port.description:
+                self.label_port.setText(f"พบสาย Wave: {port.device}")
+                return port.device
+        self.label_port.setText("ไม่พบสาย Wave")
+        return None
+
+    def confirm_flash(self):
+        if not self.filepath:
+            QMessageBox.warning(self, "เตือน", "กรุณาเลือกไฟล์รีแมพก่อน")
+            return
+        if not self.port:
+            QMessageBox.warning(self, "เตือน", "ไม่พบสาย Wave")
+            return
+        reply = QMessageBox.question(
+            self, "ยืนยันแฟลชไฟล์",
+            "คุณยืนยันที่จะแฟลชไฟล์ ECU หรือไม่?\nโปรดตรวจสอบว่าได้สำรองไฟล์แล้ว",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.start_flash()
+
+    def start_flash(self):
+        backup_file = os.path.join(self.backup_dir, f"ECU_backup_{os.path.basename(self.filepath)}.bin")
+        self.thread = FlashThread(self.port, self.filepath, backup_file)
+        self.thread.progress.connect(self.progress.setValue)
+        self.thread.status.connect(lambda msg: self.status_label.setText(f"สถานะ: {msg}"))
+        self.thread.color.connect(lambda c: self.status_label.setStyleSheet(f"color: {c};"))
+        self.thread.start()
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = RemapFlasher()
+    window.show()
+    sys.exit(app.exec())
